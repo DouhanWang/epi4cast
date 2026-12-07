@@ -7,109 +7,22 @@
 #     http://www.apache.org/licenses/LICENSE-2.0
 import argparse
 from pathlib import Path
-import numpy as np
-import pandas as pd
+from Ensemble import (
+    NEW_DATES,
+    TARGET_LENGTHS,
+    align_to_expected_dates,
+    combine_forecasts,
+    get_ref_true,
+    load_clean_df,
+    load_mean_wis_from_npy,
+)
+from recompute_wis import compute_and_save
 
-# ==========================================
-# 绝对真理：完美的日期与长度映射表
-# ==========================================
-TARGET_LENGTHS = {1: 21, 2: 20, 3: 19, 4: 18}
-NEW_DATES = [
-    "11/11/2024", "18/11/2024", "25/11/2024", "02/12/2024", "09/12/2024",
-    "16/12/2024", "23/12/2024", "30/12/2024", "06/01/2025", "13/01/2025",
-    "20/01/2025", "27/01/2025", "03/02/2025", "10/02/2025", "17/02/2025",
-    "24/02/2025", "03/03/2025", "10/03/2025", "17/03/2025", "24/03/2025",
-    "31/03/2025"
-]
 
-# -----------------------------
-# 1. 从 NPY 读取 WIS
-# -----------------------------
-def load_mean_wis_from_npy(run_dir: Path, step: int) -> float:
-    p = run_dir / f"wis80_point_step{step}.npy"
-    if not p.exists():
-        raise FileNotFoundError(f"找不到 WIS 文件: {p}")
-    return float(np.nanmean(np.load(p)))
+def unweighted_ensemble(dfs, expected_dates):
+    weights = [1.0 / len(dfs)] * len(dfs)
+    return combine_forecasts(dfs, weights, expected_dates), weights
 
-# -----------------------------
-# 2. 读取 CSV 并立刻转化为干净的数据字典
-# -----------------------------
-def load_clean_df(path: Path):
-    df = pd.read_csv(path)
-    
-    # 获取纯字符串日期
-    date_series = df["date"].astype(str).str.strip() if "date" in df.columns else None
-    
-    pred = pd.to_numeric(df["pred"], errors="coerce")
-    
-    true_col = "true" if "true" in df.columns else ("TRUE" if "TRUE" in df.columns else None)
-    y_true = pd.to_numeric(df[true_col], errors="coerce") if true_col else pd.Series([np.nan]*len(df))
-
-    lcol = next((c for c in df.columns if "lower" in c.lower() or "0.1" in c or c.lower().startswith("lo")), None)
-    ucol = next((c for c in df.columns if "upper" in c.lower() or "0.9" in c or c.lower().startswith("hi")), None)
-    
-    lower80 = pd.to_numeric(df[lcol], errors="coerce") if lcol else pd.Series([np.nan]*len(df))
-    upper80 = pd.to_numeric(df[ucol], errors="coerce") if ucol else pd.Series([np.nan]*len(df))
-
-    return pd.DataFrame({
-        "date": date_series,
-        "true": y_true,
-        "pred": pred,
-        "lower80": lower80,
-        "upper80": upper80
-    })
-
-# -----------------------------
-# 3. 提取基准 True
-# -----------------------------
-def get_ref_true(results_root: Path, country: str, target: str, expected_dates: list):
-    cands = sorted(list(results_root.rglob("*.csv")), key=lambda p: 0 if "naive" in str(p).lower() else 1)
-    
-    for p in cands:
-        if country.lower() not in str(p).lower() or target.lower() not in str(p).lower():
-            continue
-        try:
-            df = load_clean_df(p)
-            if df["true"].notna().any():
-                # 强行按要求截取
-                df_filtered = df[df["date"].isin(expected_dates)].copy()
-                if len(df_filtered) == len(expected_dates):
-                    return df_filtered[["date", "true"]]
-        except:
-            continue
-    return None
-
-# -----------------------------
-# 4. 融合逻辑 (无权重等比例平均)
-# -----------------------------
-def unweighted_ensemble(dfs: list[pd.DataFrame], expected_dates: list):
-    n = len(expected_dates)
-    num_models = len(dfs)
-    
-    # 【核心改变】：权重均分
-    w = 1.0 / num_models
-    weights = [w] * num_models
-
-    pred = np.zeros(n)
-    lo = np.zeros(n)
-    hi = np.zeros(n)
-
-    # 简单算术平均累加
-    for df in dfs:
-        pred += w * df["pred"].to_numpy()
-        lo   += w * df["lower80"].to_numpy()
-        hi   += w * df["upper80"].to_numpy()
-
-    lo = np.minimum(lo, pred)
-    hi = np.maximum(hi, pred)
-    lo = np.clip(lo, 0.0, None)
-
-    out = pd.DataFrame({"date": expected_dates, "pred": pred, "lower80": lo, "upper80": hi})
-    
-    if "true" in dfs[0].columns:
-        out.insert(1, "true", dfs[0]["true"].to_numpy())
-        
-    return out, weights
 
 # -----------------------------
 # 5. 主程序与成员配置
@@ -145,13 +58,11 @@ def run_one_country(results_root: Path, country: str, target: str):
             folder = f"{model}_{data}_{country}_{target}"
             run_dir = results_root / folder
 
-            mean_wis = load_mean_wis_from_npy(run_dir, step)
+            mean_wis = load_mean_wis_from_npy(run_dir, step, expected_dates)
             fcsv = run_dir / f"rolling_pred_step{step}.csv"
             
             df = load_clean_df(fcsv)
-            df = df[df["date"].isin(expected_dates)].copy()
-            df["date_cat"] = pd.Categorical(df["date"], categories=expected_dates, ordered=True)
-            df = df.sort_values("date_cat").drop(columns=["date_cat"]).reset_index(drop=True)
+            df = align_to_expected_dates(df, expected_dates, fcsv)
 
             if ref_true_df is not None:
                 df["true"] = ref_true_df["true"].to_numpy()
@@ -166,20 +77,24 @@ def run_one_country(results_root: Path, country: str, target: str):
             for data in data_list:
                 folder = f"{model}_{data}_{country}_{target}"
                 run_dir = results_root / folder
-                npy_path = run_dir / f"wis80_point_step{step}.npy"
+                npy_path = run_dir / f"wis_point_step{step}.npy"
                 if not npy_path.exists(): continue
                 
-                mw = float(np.nanmean(np.load(npy_path)))
+                try:
+                    mw = load_mean_wis_from_npy(run_dir, step, expected_dates)
+                except (OSError, ValueError) as exc:
+                    print(f"[SKIP] {folder} step {step}: {exc}")
+                    continue
                 if best is None or mw < best[0]:
                     best = (mw, folder, run_dir)
 
+            if best is None:
+                raise FileNotFoundError(f"No WIS files found for {model} {country} {target} step{step}")
             mean_wis, folder, run_dir = best
             fcsv = run_dir / f"rolling_pred_step{step}.csv"
             
             df = load_clean_df(fcsv)
-            df = df[df["date"].isin(expected_dates)].copy()
-            df["date_cat"] = pd.Categorical(df["date"], categories=expected_dates, ordered=True)
-            df = df.sort_values("date_cat").drop(columns=["date_cat"]).reset_index(drop=True)
+            df = align_to_expected_dates(df, expected_dates, fcsv)
 
             if ref_true_df is not None:
                 df["true"] = ref_true_df["true"].to_numpy()
@@ -192,11 +107,12 @@ def run_one_country(results_root: Path, country: str, target: str):
         ens_df, weights = unweighted_ensemble(chosen_dfs, expected_dates)
         out_path = out_dir / f"rolling_pred_step{step}.csv"
         ens_df.to_csv(out_path, index=False)
+        compute_and_save(out_path)
 
         print(f"\n=== Unweighted Ensemble {country} {target} step{step} ===")
         print(f"  --> 强制对齐长度: {target_len} 个点")
         for tag, mw in zip(chosen_tags, chosen_meanwis):
-            print(f"  成员: {tag:35s} | (仅供参考) meanWIS80={mw:.6f}")
+            print(f"  成员: {tag:35s} | (仅供参考) mean WIS={mw:.6f}")
         print("  绝对等分权重:", [float(f"{x:.4f}") for x in weights])
 
 def main():

@@ -11,18 +11,6 @@ import pandas as pd
 
 ROOT = Path("./results")
 
-# ==========================================
-# 1. Settings
-# ==========================================
-NEW_DATES = [
-    "11/11/2024", "18/11/2024", "25/11/2024", "02/12/2024", "09/12/2024",
-    "16/12/2024", "23/12/2024", "30/12/2024", "06/01/2025", "13/01/2025",
-    "20/01/2025", "27/01/2025", "03/02/2025", "10/02/2025", "17/02/2025",
-    "24/02/2025", "03/03/2025", "10/03/2025", "17/03/2025", "24/03/2025",
-    "31/03/2025"
-]
-TARGET_LEN = 21
-
 PRED_NAMES = {"pred", "target"}
 PRED_STEP_RE = re.compile(r"^pred_step\d+$", re.IGNORECASE)
 DATE_NAMES = {"timestamp", "time", "datetime", "date_time"}
@@ -54,9 +42,9 @@ def step1_rename_files(root_dir: Path):
     print("✅ Step 1 completed.\n")
 
 # ==========================================
-# Step 2 & 3：change column names + substitute 21 dates
+# Step 2: standardize prediction column names
 # ==========================================
-def step2_and_3_process_csv(path: Path):
+def standardize_csv(path: Path):
     if "ensemble" in str(path).lower():
         return "  ensemble pass"
 
@@ -94,17 +82,7 @@ def step2_and_3_process_csv(path: Path):
 
     if modified: log_msgs.append("column name fixed")
 
-    # 3. Core:substitute 21 rows of dates
-    if "date" in df.columns:
-        if len(df) >= TARGET_LEN:
-            col_idx = df.columns.get_loc("date")
-            df.iloc[-TARGET_LEN:, col_idx] = NEW_DATES
-            modified = True
-            log_msgs.append("dates replaced (last 21 rows)")
-        else:
-            log_msgs.append(f"⚠️ row count ({len(df)}) insufficient, cannot replace dates")
-
-    # 4. save
+    # Save the normalized schema while retaining the forecast target dates.
     if modified:
         cols = list(df.columns)
         if "date" in cols and cols.index("date") != 0:
@@ -122,12 +100,12 @@ def step2_and_3_process_csv(path: Path):
 def main():
     if not ROOT.exists(): return print("❌ Error: Folder not found")
     step1_rename_files(ROOT)
-    print(" --- Step 2 & 3: Process column names and dates ---")
+    print(" --- Step 2: Process column names ---")
     for p in ROOT.rglob("*.csv"):
-        res = step2_and_3_process_csv(p)
+        res = standardize_csv(p)
         if "❌" in res or "⚠️" in res: print(f"   [Warning/Error] {p.name} -> {res}")
         elif "无需" not in res and "跳过" not in res: print(f"   [Updated] {p.name} -> {res}")
-    print("\n🎉 Step 2 & 3 completed!")
+    print("\n🎉 Step 2 completed!")
 
 if __name__ == "__main__":
     main()

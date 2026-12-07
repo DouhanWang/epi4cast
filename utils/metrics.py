@@ -44,16 +44,30 @@ def WMAPE(pred, true):
     den = np.sum(np.abs(true))
     return num / den if den != 0 else np.nan
 
-def mean_WIS_interval(pred_lower, pred_upper, true, alpha):
-    """
-    pred_lower, pred_upper, true: arrays with same shape (T,) or (T,C)
-    alpha: e.g. 0.05 for 95% interval
-    """
-    width = pred_upper - pred_lower
-    below = (true < pred_lower) * (pred_lower - true)
-    above = (true > pred_upper) * (true - pred_upper)
-    is_alpha = width + (2.0 / alpha) * below + (2.0 / alpha) * above
-    return np.mean(is_alpha)
+WIS_QUANTILES = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+WIS_COLUMNS = tuple(f"q{q:g}" for q in WIS_QUANTILES)
+
+
+def forecast_quantiles(frame):
+    """Read the common WIS grid from canonical or raw quantile columns."""
+    columns = {str(column).strip(): column for column in frame.columns}
+    selected = [next((columns[key] for key in (f"q{q:g}", f"{q:g}") if key in columns), None)
+                for q in WIS_QUANTILES]
+    missing = [name for name, column in zip(WIS_COLUMNS, selected) if column is None]
+    if missing:
+        raise ValueError(f"Missing WIS forecast quantiles: {', '.join(missing)}")
+    return frame[selected].to_numpy(dtype=float)
+
+
+def weighted_interval_score(quantiles, true):
+    """Pointwise WIS on the common grid, equivalent to mean doubled pinball loss."""
+    true = np.asarray(true, dtype=float)
+    quantiles = np.asarray(quantiles, dtype=float)
+    if quantiles.shape != true.shape + (len(WIS_QUANTILES),):
+        raise ValueError("WIS requires one row of nine quantiles per observation.")
+    error = true[..., None] - quantiles
+    levels = np.asarray(WIS_QUANTILES)
+    return 2 * np.mean(np.maximum(levels * error, (levels - 1) * error), axis=-1)
 
 
 def metric(pred, true, quantiles=None):

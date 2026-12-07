@@ -5,7 +5,6 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-import os
 import re
 import numpy as np
 from pathlib import Path
@@ -22,15 +21,13 @@ TARGET_LENGTHS = {
 }
 
 def process_all_wis_npy():
-    print("🚀 --- Step 1: Start processing wis80_point npy files ---")
+    print("🚀 --- Step 1: Start processing wis_point npy files ---")
     stats = {"processed": 0, "skipped_perfect": 0, "error": 0}
     
     # find filename with step (1, 2, 3, 4)
-    step_re = re.compile(r"wis80_point_step(\d+)\.npy", re.IGNORECASE)
+    step_re = re.compile(r"wis_point_step(\d+)\.npy", re.IGNORECASE)
     
-    for p in ROOT.rglob("wis80_point_step*.npy"):
-        path_str = str(p).lower()
-        
+    for p in ROOT.rglob("wis_point_step*.npy"):
         match = step_re.search(p.name)
         if not match:
             continue
@@ -42,12 +39,17 @@ def process_all_wis_npy():
         # 3. read, truncate, and save
         try:
             arr = np.load(p)
+            dates_path = p.with_name(f"wis_dates_step{step}.npy")
+            dates = np.load(dates_path)
+            if len(arr) != len(dates):
+                raise ValueError("WIS scores and target dates must have the same length.")
             current_len = len(arr)
             
             # case A: raw length greater than target length -> need to truncate from the end
             if current_len > target_len:
                 new_arr = arr[-target_len:]  # core: take the last target_len elements
                 np.save(p, new_arr)
+                np.save(dates_path, dates[-target_len:])
                 stats["processed"] += 1
                 print(f"✅ [Truncation Successful] {p.parent.name}/{p.name} | Original length {current_len} -> Retained {target_len} elements")
                 

@@ -78,7 +78,7 @@ Useful preprocessing scripts:
 - `extract_raw_data.py`: extract target ILI data from raw surveillance files.
 - `extract_respicast_point_pred.py` and `extract_respicast_wis_point_to_npy.py`: extract RespiCast point forecasts and interval-score inputs.
 - `check_missing_wis_rows.py`: check missing RespiCast WIS rows.
-- `recompute_wis.py`: recompute IS80/WIS80 where needed.
+- `recompute_wis.py`: recompute WIS from saved predictive quantiles.
 - `data_handling.py`: convert simulated exogenous `.npy` data into CSV format.
 - `data_combine.py`: combine observed and simulated trajectories into combined datasets.
 - `data_augmentation.py`: generate endogenous augmented trajectories and combine them with observed data.
@@ -110,19 +110,43 @@ conda run -n tabpfn-ts --no-capture-output powershell -ExecutionPolicy Bypass -F
 
 ## Post-Processing and Evaluation
 
+WIS uses the predictive median and the central 20%, 40%, 60%, and 80% intervals
+(quantiles 0.1 through 0.9) for every method. PICP80 reports coverage of the
+80% interval. Per-target WIS and dates are saved as `wis_point_step<N>.npy`
+and `wis_dates_step<N>.npy`. Use forecasts from the same target dates when
+comparing scores. Historical residual-calibrated forecasts that contain only
+the 80% bounds need to be recalibrated with the full grid. Archived Gaussian
+ARIMA forecasts can recover their quantiles from the point forecast and the
+upper 80% bound using the normal forecast distribution.
+
+To score existing TabPFN-TS forecasts and the RespiCast hub predictions:
+
+```powershell
+python recompute_wis.py --run-pattern "TabPFN_ts*"
+python extract_respicast_wis_point_to_npy.py
+```
+
+The raw public [QMUL-SEIR ILI forecasts](https://github.com/european-modelling-hubs/RespiCast-SyndromicIndicators/tree/main/model-output/QMUL-SEIR)
+for this evaluation are stored in `dataset/QMUL-SEIR`. Run
+`python extract_respicast_wis_point_to_npy.py --qmul-seir` to populate the
+`results/SEIR_real_<country>_ILI` folders and write `results/qmul_seir_coverage.csv`.
+The coverage report lists the missing target weeks per country and horizon.
+WIS uses the dates with both a complete forecast and an observation from the
+corresponding real-data Naive evaluation CSV.
+
 After training and prediction:
 
 - `postprocess_nonneg_dlinear.py`: enforce non-negative DLinear predictions.
 - `fix_column_names_preds.py`: standardize prediction file column names.
-- `fix_wis_length.py`: check and fix interval-score vector lengths.
+- `fix_wis_length.py`: check and trim WIS vectors together with their target dates.
 - `Ensemble.py`: build the weighted ensemble from model predictions.
 - `Unweighted_Ensemble.py`: build the unweighted ensemble baseline.
-- `recompute_wis.py`: compute IS80/WIS80 for model and ensemble predictions.
+- `recompute_wis.py`: compute WIS for model and ensemble predictions with complete quantiles.
 - `all_metrics.py`: compute point and interval metrics.
 - `make_metrics_tables_latex.py`: generate LaTeX metric tables.
 - `draw_forecast.py`: plot forecasts for all countries and horizons.
 - `draw_forecast_best_model.py`: compare RespiCast and the best-performing model.
-- `WIS_plot.py`: plot relative interval-score results.
+- `WIS_plot.py`: plot relative WIS results.
 - `rAE_plot.py`: plot relative absolute-error results.
 - `plot_win_counts.py`: plot model win counts across countries and horizons.
 

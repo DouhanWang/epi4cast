@@ -14,6 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.lines as mlines
 from pathlib import Path
+from recompute_wis import load_prediction_frame, normalize_date_key
 
 # ==========================================
 # 1. Color and setting definitions
@@ -133,41 +134,30 @@ def load_true_from_csv(csv_path, last_n=25):
     
     return t_vals[-last_n:], d_vals[-last_n:]
 
-def load_pred_from_csv(csv_path, last_n=18):
+def load_pred_from_csv(csv_path, target_dates):
     p = Path(str(csv_path).replace("\\", "/"))
     if not p.exists(): return None, None, None
 
-    df = pd.read_csv(p)
+    df = load_prediction_frame(p)
 
     cols = {c.lower(): c for c in df.columns}
     
     pcol = next((cols[k] for k in ["pred", "y_pred", "forecast", "target", "0.5", "median"] if k in cols), None)
-    if not pcol: return None, None, None
-    
-    p_vals = pd.to_numeric(df[pcol], errors='coerce').values
+    if pcol is None:
+        pcol = next((col for col in df.columns if col.startswith("pred_step")), None)
+    date_col = next((cols[k] for k in ("date", "timestamp", "target_date") if k in cols), None)
+    if pcol is None or date_col is None:
+        return None, None, None
 
     lcol = next((cols[k] for k in cols if "lower" in k or "lo" in k or "0.1" in k), None)
     ucol = next((cols[k] for k in cols if "upper" in k or "hi" in k or "0.9" in k), None)
-    
-    l_vals = pd.to_numeric(df[lcol], errors='coerce').values if lcol else None
-    u_vals = pd.to_numeric(df[ucol], errors='coerce').values if ucol else None
-    
-    valids = np.where(~np.isnan(p_vals))[0]
-    if len(valids) == 0: return None, None, None
-    end_idx = valids[-1] + 1 
-    
-    p_vals = p_vals[:end_idx]
-
-    if l_vals is not None: l_vals = l_vals[:end_idx]
-    if u_vals is not None: u_vals = u_vals[:end_idx]
-    
-    def _slice(arr):
-        if arr is None: return None
-        if len(arr) >= last_n: return arr[-last_n:]
-        pad = np.full(last_n - len(arr), np.nan)
-        return np.concatenate([pad, arr])
-        
-    return _slice(p_vals), _slice(l_vals), _slice(u_vals)
+    dates = normalize_date_key(df[date_col])
+    frame = df.set_index(dates).reindex(normalize_date_key(pd.Series(target_dates)))
+    if frame[pcol].isna().all():
+        return None, None, None
+    values = [pd.to_numeric(frame[c], errors="coerce").to_numpy() if c is not None else None
+              for c in (pcol, lcol, ucol)]
+    return tuple(values)
 
 # ==========================================
 # 3. Plotting function
@@ -242,7 +232,7 @@ def plot_point_forecast_with_interval(
             best_row = others.loc[others["value"].idxmin()]
             rows_to_plot.append(best_row)
             m_set_str = best_row['train_setting'] if pd.notna(best_row['train_setting']) else ''
-            metric_display = "IS" if metric_type == "WIS80_mean" else metric_type
+            metric_display = "WIS" if metric_type == "WIS_mean" else metric_type
             print(f"[{country}] 查表锁定 {metric_display} 最强: {best_row['method']} {m_set_str} ({metric_display}: {best_row['value']:.2f})")
 
 
@@ -252,7 +242,7 @@ def plot_point_forecast_with_interval(
             
             csv_path = get_csv_path_from_row(row, horizon)
             
-            p_17, l_17, u_17 = load_pred_from_csv(csv_path, last_n=18)
+            p_17, l_17, u_17 = load_pred_from_csv(csv_path, plot_dates[-pred_len:])
             if p_17 is None:
                 continue
                 
@@ -320,7 +310,7 @@ def plot_point_forecast_with_interval(
     fig.subplots_adjust(wspace=0.2, hspace=0.35, bottom=0.15)
     fig.legend(handles=legend_elements, loc="lower center", ncol=min(7, len(legend_elements)), bbox_to_anchor=(0.5, 0.02), fontsize=11, frameon=False)
     
-    metric_display = "IS" if metric_type == "WIS80_mean" else metric_type
+    metric_display = "WIS" if metric_type == "WIS_mean" else metric_type
     fig.suptitle(f"Forecast Horizon {horizon}: RespiCast vs. Best Alternative (By {metric_display})", fontsize=15, fontweight="bold", y=0.93)
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -337,10 +327,10 @@ if __name__ == "__main__":
         out_path="./test_results/montages/all_countries_forecast_step4_MAE_Interval.pdf"
     )
 
-    # 2. Based on IS ranking
+    # 2. Based on WIS ranking
     plot_point_forecast_with_interval(
         metrics_csv="./results/metrics_tables/point_metrics_long_real_sim.csv",
         horizon=4,
-        metric_type="WIS80_mean",  # Note: This metric is called WIS80_mean in the CSV
+        metric_type="WIS_mean",  # Note: This metric is called WIS_mean in the CSV
         out_path="./test_results/montages/all_countries_forecast_step4_WIS_Interval.pdf"
     )

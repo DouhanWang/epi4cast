@@ -17,7 +17,7 @@ DATASET_TYPE = "real"
 
 COUNTRIES = ["Belgium","Czechia","Denmark","France","Ireland","Italy","Netherlands","Poland","Romania"]
 STEPS = [1, 2, 3, 4]
-ALL_METRICS = ["MAE", "wMAPE", "WIS80_mean"]
+ALL_METRICS = ["MAE", "wMAPE", "WIS_mean"]
 
 # Flat column order
 COL_PLAN = [
@@ -112,7 +112,7 @@ def main():
     metric_display = {
         "MAE":       "MAE",
         "wMAPE":     "wMAPE",
-        "WIS80_mean": "mean WIS",
+        "WIS_mean": "mean WIS",
     }
 
     h1_line, cmidrule_line, h2_line = build_header()

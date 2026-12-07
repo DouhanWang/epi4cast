@@ -10,6 +10,7 @@ import os
 import numpy as np
 import pandas as pd
 from epi4cast.utils.tools import visual
+from epi4cast.utils.metrics import WIS_QUANTILES, forecast_quantiles, weighted_interval_score
 from tabpfn_time_series import (
     FeatureTransformer,
     TabPFNTimeSeriesPredictor,
@@ -66,20 +67,6 @@ def _pad_future_rows(curr_test_df: pd.DataFrame, need_len: int, time_col: str, i
     out = pd.concat([curr_test_df, future_df], ignore_index=True)
     return out
 
-def WIS_interval(pred_lower, pred_upper, true, alpha: float):
-    """
-    pred_lower, pred_upper, true: numpy arrays same shape (T,)
-    alpha: e.g. 0.2 for 80% interval
-    """
-    pred_lower = np.asarray(pred_lower, dtype=float)
-    pred_upper = np.asarray(pred_upper, dtype=float)
-    true = np.asarray(true, dtype=float)
-
-    width = pred_upper - pred_lower
-    below = (true < pred_lower) * (pred_lower - true)
-    above = (true > pred_upper) * (true - pred_upper)
-    wis = width + (2.0 / alpha) * below + (2.0 / alpha) * above
-    return wis
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_path", type=str, required=True, help="CSV path")
@@ -183,7 +170,7 @@ def main():
             train_tsdf_feat, test_tsdf_feat = feature_transformer.transform(train_tsdf, test_tsdf)
 
             # Predict
-            pred_chunk = predictor.predict(train_tsdf_feat, test_tsdf_feat)
+            pred_chunk = predictor.predict(train_tsdf_feat, test_tsdf_feat, quantiles=list(WIS_QUANTILES))
             pred_chunk_df = pred_chunk.reset_index(drop=False)
 
             # save only the step-th row
@@ -210,43 +197,26 @@ def main():
         pred_step.to_csv(out_csv, index=False)
         print(f"Saved: {out_csv}  (rows={len(pred_step)})")
 
-    # ==========================
-    # WIS80 per-step (alpha=0.2)
-    # ==========================
-    alpha = 0.2
     true_s = df_raw["target"].to_numpy(dtype=float)
-
-    def _qcol(df: pd.DataFrame, q):
-        # handle numeric or string column names
-        if q in df.columns:
-            return df[q]
-        qs = str(q)
-        if qs in df.columns:
-            return df[qs]
-        raise KeyError(f"Quantile column {q} not found. Columns={df.columns.tolist()}")
-
-    def compute_wis_for_step(pred_step_df: pd.DataFrame, step: int) -> np.ndarray:
-        # need quantiles + train_end
-        lower = _qcol(pred_step_df, 0.1).to_numpy(dtype=float)
-        upper = _qcol(pred_step_df, 0.9).to_numpy(dtype=float)
-        train_end = pred_step_df["train_end"].to_numpy(dtype=int)
-
-        truth_idx = train_end + (step - 1)
-        mask = (truth_idx >= 0) & (truth_idx < len(true_s)) & np.isfinite(lower) & np.isfinite(upper)
-
-        lower = lower[mask]
-        upper = upper[mask]
-        truth = true_s[truth_idx[mask]]
-
-        return WIS_interval(lower, upper, truth, alpha=alpha)
-
-    for step in range(1, pred_len + 1):
-        if step not in pred_steps:
-            continue
-        wis80 = compute_wis_for_step(pred_steps[step], step=step)
-        npy_path = os.path.join(args.out_dir, f"wis80_point_step{step}.npy")
-        np.save(npy_path, wis80)
-        print(f"Saved: {npy_path}  (n={wis80.size}, mean={float(np.nanmean(wis80)) if wis80.size else None})")
+    for step, pred_step in pred_steps.items():
+        truth_idx = pred_step["train_end"].to_numpy(dtype=int) + step - 1
+        in_range = (truth_idx >= 0) & (truth_idx < len(true_s))
+        aligned = pred_step.loc[in_range]
+        truth = true_s[truth_idx[in_range]]
+        quantiles = forecast_quantiles(aligned)
+        wis = weighted_interval_score(quantiles, truth)
+        valid = np.isfinite(wis)
+        dates = pd.to_datetime(df_raw[time_col].iloc[truth_idx[in_range][valid]])
+        npy_path = os.path.join(args.out_dir, f"wis_point_step{step}.npy")
+        np.save(npy_path, wis[valid])
+        np.save(os.path.join(args.out_dir, f"wis_dates_step{step}.npy"),
+                dates.dt.strftime("%Y-%m-%d").to_numpy(dtype=str))
+        rolling = aligned.copy()
+        rolling["date"] = df_raw[time_col].iloc[truth_idx[in_range]].to_numpy()
+        rolling["true"] = truth
+        rolling["pred"] = quantiles[:, 4]
+        rolling.to_csv(os.path.join(args.out_dir, f"rolling_pred_step{step}.csv"), index=False)
+        print(f"Saved: {npy_path} (n={valid.sum()}, mean={wis[valid].mean() if valid.any() else np.nan})")
     # ==========================
     # Plot step1..4 to: test_result/<data>_TabPFN_ts/rolling_test_step_k.png
     # ==========================

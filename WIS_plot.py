@@ -104,104 +104,32 @@ def _find_latest_run(run_dirs, country: str, method_tag: str):
     return sorted(cand, key=lambda x: os.path.getmtime(x))[-1]
 
 
-def _coerce_dates(x):
-    """
-    Convert various date containers to a list of python objects comparable by str().
-    Accepts list of datetime/date, numpy datetime64, pandas Timestamp, etc.
-    """
-    if x is None:
-        return None
-    if isinstance(x, np.ndarray) and x.shape == ():
-        x = x.item()
-    if isinstance(x, (list, tuple, np.ndarray)):
-        out = []
-        for v in list(x):
-            if isinstance(v, np.ndarray) and v.shape == ():
-                v = v.item()
-            out.append(v)
-        return out
-    return None
-
-
 def _load_wis_from_run(run_dir: str, wis_file_prefix: str, horizon: int):
     p = os.path.join(run_dir, f"{wis_file_prefix}{int(horizon)}.npy")
     if not os.path.exists(p):
         return None, None
 
-    obj = np.load(p, allow_pickle=True)
-    if isinstance(obj, np.ndarray) and obj.shape == ():
-        obj = obj.item()
+    scores = np.load(p)
+    date_path = os.path.join(run_dir, f"wis_dates_step{int(horizon)}.npy")
+    if not os.path.exists(date_path):
+        print(f"[warn] Missing WIS dates for {p}")
+        return None, None
+    dates = np.load(date_path)
+    if len(dates) != len(scores):
+        raise ValueError(f"WIS dates and scores differ in length for {p}")
+    return scores, dates
 
-    dates = None
-
-    # if dict: extract wis + dates
-    if isinstance(obj, dict):
-        # --- dates keys ---
-        for dk in ["dates", "date", "timestamp", "time", "ds", "target_dates", "forecast_dates"]:
-            if dk in obj:
-                dates = _coerce_dates(obj[dk])
-                break
-
-        # --- wis keys ---
-        key_candidates = [
-            "wis", "WIS", "wis80", "wis_80", "wis80_point", "wis_point",
-            "scores", "score", "values", "arr", "array", "data"
-        ]
-        picked = None
-        for k in key_candidates:
-            if k in obj:
-                picked = obj[k]
-                break
-        if picked is None:
-            for v in obj.values():
-                if isinstance(v, (list, tuple, np.ndarray)):
-                    picked = v
-                    break
-        if picked is None:
-            print(f"[warn] {p} is dict but no array-like WIS found. keys={list(obj.keys())}")
-            return None, dates
-        obj = picked
-        if isinstance(obj, np.ndarray) and obj.shape == ():
-            obj = obj.item()
-
-    # normalize to float array
-    if isinstance(obj, np.ndarray) and obj.dtype == object:
-        try:
-            obj = np.array(obj, dtype=float)
-        except Exception:
-            flat = []
-            for x in obj.ravel():
-                if x is None:
-                    continue
-                if isinstance(x, (list, tuple, np.ndarray)):
-                    flat.extend(np.asarray(x).ravel().tolist())
-                else:
-                    flat.append(x)
-            obj = np.asarray(flat, dtype=float)
-
-    if isinstance(obj, (list, tuple)):
-        obj = np.asarray(obj, dtype=float)
-
-    try:
-        arr = np.asarray(obj, dtype=float).ravel()
-    except Exception:
-        print(f"[warn] cannot cast to float: {p} type={type(obj)}")
-        return None, dates
-
-    return arr, dates
 
 def _align_by_dates(wis_a, dates_a, wis_b, dates_b):
     """
     Align two WIS arrays by intersection of dates.
-    Returns (a_aligned, b_aligned). If dates missing, falls back to min-length truncation.
+    Returns the two arrays on their common target dates.
     """
     if wis_a is None or wis_b is None:
         return None, None
 
-    # fallback if any dates missing
     if dates_a is None or dates_b is None:
-        n = min(len(wis_a), len(wis_b))
-        return np.asarray(wis_a[:n], float), np.asarray(wis_b[:n], float)
+        return None, None
 
     # build index maps by stringified date (robust across date/datetime/Timestamp)
     map_a = {str(d): i for i, d in enumerate(dates_a)}
@@ -237,7 +165,7 @@ def plot_relative_wis_paper_all(
     horizons=(1, 2, 3, 4),
     methods=None,
     baseline_tag="Naive_real",
-    wis_file_prefix="wis80_point_step",
+    wis_file_prefix="wis_point_step",
     settings_contains=None,   # set to None if you don't want filtering
     out_dir="./test_results/montages",
     dpi=300,
@@ -245,7 +173,7 @@ def plot_relative_wis_paper_all(
 ):
     """
     Generate 9 countries x 4 steps = 36 plots:
-      Relative IS = IS(method) / IS(baseline_tag)
+      Relative WIS = WIS(method) / WIS(baseline_tag)
     Using latest run folder for each (country, method_tag).
     Outliers disabled.
     """
@@ -387,10 +315,10 @@ def plot_relative_wis_paper_all(
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
 
-            ax.set_ylabel("Relative IS (vs. Naive Real)")
+            ax.set_ylabel("Relative WIS (vs. Naive Real)")
             ax.set_ylim(y0, y1)
             ax.margins(y=0.02) 
-            ax.set_title(f"{country}: Relative IS ({h}-step ahead)")
+            ax.set_title(f"{country}: Relative WIS ({h}-step ahead)")
 
             plt.setp(ax.get_xticklabels(), rotation=18, ha="right")
 
@@ -446,7 +374,7 @@ def plot_relative_wis_grid_3x3(
         horizon=1,
         methods=None,
         baseline_tag="Naive_real",
-        wis_file_prefix="wis80_point_step",
+        wis_file_prefix="wis_point_step",
         settings_contains=None,
         out_path="./test_results/montages/relwis_grid_step1.pdf",
         dpi=800,
@@ -584,7 +512,7 @@ def plot_relative_wis_grid_3x3(
 
 
         if r == 2:
-            ax.set_xlabel("Relative IS (vs. Naive Real)", fontsize=14, color="#333333", labelpad=8)
+            ax.set_xlabel("Relative WIS (vs. Naive Real)", fontsize=14, color="#333333", labelpad=8)
         else:
             ax.tick_params(axis='x', bottom=True, labelbottom=False)
 
@@ -605,7 +533,7 @@ if __name__ == "__main__":
         horizon=1,
         methods=DEFAULT_METHODS,
         baseline_tag="Naive_real",
-        wis_file_prefix="wis80_point_step",
+        wis_file_prefix="wis_point_step",
         settings_contains=None,
         out_path="./test_results/montages/relwis_grid_step1_new.pdf",
         ylim=(0,4),

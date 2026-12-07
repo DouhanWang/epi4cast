@@ -10,6 +10,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from recompute_wis import compute_and_save, load_prediction_frame
+from utils.metrics import WIS_COLUMNS, forecast_quantiles
+
 
 TARGET_LENGTHS = {1: 21, 2: 20, 3: 19, 4: 18}
 NEW_DATES = [
@@ -21,13 +24,19 @@ NEW_DATES = [
 ]
 
 # -----------------------------
-# 1. From NPY read IS
+# 1. Read WIS from NPY
 # -----------------------------
-def load_mean_wis_from_npy(run_dir: Path, step: int) -> float:
-    p = run_dir / f"wis80_point_step{step}.npy"
+def load_mean_wis_from_npy(run_dir: Path, step: int, expected_dates: list[str]) -> float:
+    p = run_dir / f"wis_point_step{step}.npy"
     if not p.exists():
-        raise FileNotFoundError(f"Cannot find IS file: {p}")
-    return float(np.nanmean(np.load(p)))
+        raise FileNotFoundError(f"Cannot find WIS file: {p}")
+    date_file = run_dir / f"wis_dates_step{step}.npy"
+    dates = normalize_dates_ddmmyyyy(pd.Series(np.load(date_file)))
+    scores = align_to_expected_dates(pd.DataFrame({"date": dates, "wis": np.load(p)}),
+                                     expected_dates, p)
+    if not np.isfinite(scores["wis"]).all():
+        raise ValueError(f"Nonfinite WIS scores: {p}")
+    return float(scores["wis"].mean())
 
 def normalize_dates_ddmmyyyy(date_series: pd.Series):
     raw = date_series.astype(str).str.strip()
@@ -45,8 +54,8 @@ def normalize_dates_ddmmyyyy(date_series: pd.Series):
     return formatted.where(parsed.notna(), raw)
 
 
-def load_clean_df(path: Path):
-    df = pd.read_csv(path)
+def load_clean_df(path: Path, require_quantiles=True):
+    df = load_prediction_frame(path)
 
     # date DD/MM/YYYY
     if "date" in df.columns:
@@ -63,19 +72,14 @@ def load_clean_df(path: Path):
     true_col = "true" if "true" in df.columns else ("TRUE" if "TRUE" in df.columns else None)
     y_true = pd.to_numeric(df[true_col], errors="coerce") if true_col else pd.Series([np.nan]*len(df))
 
-    lcol = next((c for c in df.columns if "lower" in c.lower() or "0.1" in c or c.lower().startswith("lo")), None)
-    ucol = next((c for c in df.columns if "upper" in c.lower() or "0.9" in c or c.lower().startswith("hi")), None)
-    
-    lower80 = pd.to_numeric(df[lcol], errors="coerce") if lcol else pd.Series([np.nan]*len(df))
-    upper80 = pd.to_numeric(df[ucol], errors="coerce") if ucol else pd.Series([np.nan]*len(df))
+    out = pd.DataFrame({"date": date_series, "true": y_true, "pred": pred})
+    try:
+        out[list(WIS_COLUMNS)] = forecast_quantiles(df)
+    except ValueError as exc:
+        if require_quantiles:
+            raise ValueError(f"{path}: {exc}") from exc
+    return out
 
-    return pd.DataFrame({
-        "date": date_series,
-        "true": y_true,
-        "pred": pred,
-        "lower80": lower80,
-        "upper80": upper80
-    })
 
 def align_to_expected_dates(df: pd.DataFrame, expected_dates: list[str], source):
     df = df[df["date"].isin(expected_dates)].copy()
@@ -103,43 +107,37 @@ def get_ref_true(results_root: Path, country: str, target: str, expected_dates: 
         if country.lower() not in str(p).lower() or target.lower() not in str(p).lower():
             continue
         try:
-            df = load_clean_df(p)
+            df = load_clean_df(p, require_quantiles=False)
             if df["true"].notna().any():
                 # 强行按要求截取
                 df_filtered = df[df["date"].isin(expected_dates)].copy()
                 if len(df_filtered) == len(expected_dates):
-                    return df_filtered[["date", "true"]]
+                    return align_to_expected_dates(df_filtered[["date", "true"]], expected_dates, p)
         except:
             continue
     return None
 
 
-def weighted_ensemble(dfs: list[pd.DataFrame], mean_wis_list: list[float], expected_dates: list):
-    wis = np.array(mean_wis_list, dtype=float)
-    wis = np.where(np.isfinite(wis) & (wis > 0), wis, np.inf)
-    w = 1.0 / (wis + 1e-12)
-    w = w / w.sum()
-
-    n = len(expected_dates)
-    pred = np.zeros(n)
-    lo = np.zeros(n)
-    hi = np.zeros(n)
-
-    for i, df in enumerate(dfs):
-        pred += w[i] * df["pred"].to_numpy()
-        lo   += w[i] * df["lower80"].to_numpy()
-        hi   += w[i] * df["upper80"].to_numpy()
-
-    lo = np.minimum(lo, pred)
-    hi = np.maximum(hi, pred)
-    lo = np.clip(lo, 0.0, None)
-
-    out = pd.DataFrame({"date": expected_dates, "pred": pred, "lower80": lo, "upper80": hi})
-    
-    if "true" in dfs[0].columns:
+def combine_forecasts(dfs, weights, expected_dates):
+    predictions = np.stack([df["pred"].to_numpy() for df in dfs])
+    quantiles = np.stack([forecast_quantiles(df) for df in dfs])
+    if not np.isfinite(quantiles).all():
+        raise ValueError("Each member needs all WIS quantiles for every ensemble date.")
+    pooled = np.average(quantiles, weights=weights, axis=0).clip(min=0)
+    out = pd.DataFrame(pooled, columns=WIS_COLUMNS)
+    out.insert(0, "date", expected_dates)
+    out["pred"] = np.average(predictions, weights=weights, axis=0)
+    out["lower80"], out["upper80"] = out["q0.1"], out["q0.9"]
+    if "true" in dfs[0]:
         out.insert(1, "true", dfs[0]["true"].to_numpy())
-        
-    return out, w
+    return out
+
+
+def weighted_ensemble(dfs: list[pd.DataFrame], mean_wis_list: list[float], expected_dates: list):
+    wis = np.asarray(mean_wis_list, dtype=float)
+    weights = 1.0 / (wis + 1e-12)
+    weights /= weights.sum()
+    return combine_forecasts(dfs, weights, expected_dates), weights
 
 
 fixed_members = [
@@ -174,7 +172,7 @@ def run_one_country(results_root: Path, country: str, target: str):
             folder = f"{model}_{data}_{country}_{target}"
             run_dir = results_root / folder
 
-            mean_wis = load_mean_wis_from_npy(run_dir, step)
+            mean_wis = load_mean_wis_from_npy(run_dir, step, expected_dates)
             fcsv = run_dir / f"rolling_pred_step{step}.csv"
             
             df = load_clean_df(fcsv)
@@ -194,10 +192,14 @@ def run_one_country(results_root: Path, country: str, target: str):
             for data in data_list:
                 folder = f"{model}_{data}_{country}_{target}"
                 run_dir = results_root / folder
-                npy_path = run_dir / f"wis80_point_step{step}.npy"
+                npy_path = run_dir / f"wis_point_step{step}.npy"
                 if not npy_path.exists(): continue
                 
-                mw = float(np.nanmean(np.load(npy_path)))
+                try:
+                    mw = load_mean_wis_from_npy(run_dir, step, expected_dates)
+                except (OSError, ValueError) as exc:
+                    print(f"[SKIP] {folder} step {step}: {exc}")
+                    continue
                 if best is None or mw < best[0]:
                     best = (mw, folder, run_dir)
 
@@ -222,11 +224,12 @@ def run_one_country(results_root: Path, country: str, target: str):
         ens_df, weights = weighted_ensemble(chosen_dfs, chosen_meanwis, expected_dates)
         out_path = out_dir / f"rolling_pred_step{step}.csv"
         ens_df.to_csv(out_path, index=False)
+        compute_and_save(out_path)
 
         print(f"\n=== Ensemble {country} {target} step{step} ===")
         print(f"  --> Same length: {target_len} points")
         for tag, mw in zip(chosen_tags, chosen_meanwis):
-            print(f"  Model: {tag:35s} | mean IS80={mw:.6f}")
+            print(f"  Model: {tag:35s} | mean WIS={mw:.6f}")
         print("  Weights:", [float(f"{x:.4f}") for x in weights])
 
 def main():

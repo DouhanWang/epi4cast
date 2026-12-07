@@ -5,24 +5,14 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-import os
+import argparse
+import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-
-TARGET_LENGTHS = {1: 21, 2: 20, 3: 19, 4: 18}
-
-
-def wis_pointwise(pred_lower, pred_upper, true, alpha):
-    pred_lower = np.asarray(pred_lower, dtype=float)
-    pred_upper = np.asarray(pred_upper, dtype=float)
-    true = np.asarray(true, dtype=float)
-
-    width = pred_upper - pred_lower
-    below = (true < pred_lower) * (pred_lower - true)
-    above = (true > pred_upper) * (true - pred_upper)
-    return width + (2.0 / alpha) * below + (2.0 / alpha) * above
+from utils.metrics import forecast_quantiles, weighted_interval_score
 
 
 def normalize_date_key(date_series):
@@ -45,141 +35,94 @@ def normalize_date_key(date_series):
     return parsed.dt.strftime("%Y-%m-%d")
 
 
-def find_true_col(df):
-    return next((c for c in df.columns if str(c).strip().lower() == "true"), None)
-
-
-def find_interval_cols(df):
-    lower_col = next(
-        (
-            c
-            for c in df.columns
-            if "lower" in c.lower() or "0.1" in c or c.lower().startswith("lo")
-        ),
-        None,
-    )
-    upper_col = next(
-        (
-            c
-            for c in df.columns
-            if "upper" in c.lower() or "0.9" in c or c.lower().startswith("hi")
-        ),
-        None,
-    )
-    return lower_col, upper_col
-
-
-def compute_and_save(country, step, model_name, alpha=0.2):
-    target_dir = f"results/{model_name}_real_{country}_ILI"
-    target_path = f"{target_dir}/rolling_pred_step{step}.csv"
-    naive_path = f"results/Naive_real_{country}_ILI/rolling_pred_step{step}.csv"
-
-    if not os.path.exists(target_path):
-        raise FileNotFoundError(f"Missing prediction file: {target_path}")
-    if not os.path.exists(naive_path):
-        raise FileNotFoundError(f"Missing Naive truth file: {naive_path}")
-
-    df_target = pd.read_csv(target_path)
-    df_naive = pd.read_csv(naive_path)
-
-    if "date" not in df_target.columns or "date" not in df_naive.columns:
-        raise ValueError("Missing date column in prediction or Naive file.")
-
-    df_target["date_key"] = normalize_date_key(df_target["date"])
-    df_naive["date_key"] = normalize_date_key(df_naive["date"])
-
-    bad_target_dates = df_target.loc[df_target["date_key"].isna(), "date"].head(5).tolist()
-    bad_naive_dates = df_naive.loc[df_naive["date_key"].isna(), "date"].head(5).tolist()
-    if bad_target_dates or bad_naive_dates:
-        raise ValueError(
-            f"Failed to parse dates: target={bad_target_dates}, naive={bad_naive_dates}"
+def load_prediction_frame(prediction_path):
+    frame = pd.read_csv(prediction_path)
+    true_col = next((c for c in frame if c.lower() == "true"), None)
+    run = re.fullmatch(r"TabPFN_ts_(.+)", prediction_path.parent.name, flags=re.IGNORECASE)
+    if run and "train_end" in frame and true_col is None:
+        # Historical TabPFN exports had their dates replaced with the step-1 dates.
+        dataset_name = run[1]
+        dataset_path = Path(__file__).resolve().parent / "dataset" / f"{dataset_name}.csv"
+        observed = pd.read_csv(dataset_path)
+        if "item_id" in frame and "item_id" in observed:
+            item_id = frame["item_id"].unique()
+            if len(item_id) != 1:
+                raise ValueError("Expected one item per historical TabPFN run.")
+            observed = observed.loc[observed["item_id"] == item_id[0]]
+        step = int(re.search(r"step(\d+)\.csv$", prediction_path.name).group(1))
+        truth_index = frame["train_end"].astype(int) + step - 1
+        valid = truth_index.between(0, len(observed) - 1)
+        truth = observed.iloc[truth_index[valid]]
+        dates = pd.to_datetime(
+            truth["anno"].astype(str) + "-W" + truth["settimana"].astype(str).str.zfill(2) + "-1",
+            format="%G-W%V-%u",
         )
+        frame = frame.loc[valid].copy()
+        frame["date"] = dates.to_numpy()
+        frame["true"] = truth["incidenza"].to_numpy()
+    return frame
 
-    true_col = find_true_col(df_naive)
-    if not true_col:
-        raise ValueError("Could not find TRUE/true column in Naive file.")
 
-    lower_col, upper_col = find_interval_cols(df_target)
-    if not lower_col or not upper_col:
-        raise ValueError(
-            f"Could not find lower/upper columns. Columns: {list(df_target.columns)}"
-        )
+def compute_and_save(prediction_path, truth_path=None):
+    """Recompute WIS from saved forecasts and date-matched observations."""
+    prediction_path = Path(prediction_path)
+    step = int(re.search(r"step(\d+)\.csv$", prediction_path.name).group(1))
+    frame = load_prediction_frame(prediction_path)
+    quantiles = forecast_quantiles(frame)
+    date_col = next(name for name in ("date", "timestamp") if name in frame)
+    dates = normalize_date_key(frame[date_col])
+    if dates.isna().any() or dates.duplicated().any():
+        raise ValueError("Forecast dates must be valid and unique.")
 
-    df_naive_truth = df_naive[["date_key", true_col]].drop_duplicates("date_key", keep="last")
-    df_merged = pd.merge(
-        df_target[["date_key", lower_col, upper_col]],
-        df_naive_truth,
-        on="date_key",
-        how="left",
-    )
+    true_col = next((col for col in frame if col.lower() == "true"), None)
+    if true_col is not None and frame[true_col].notna().any():
+        true = pd.to_numeric(frame[true_col], errors="coerce").to_numpy()
+    else:
+        if truth_path is None:
+            raise ValueError("A date-matched observation CSV is required.")
+        truth = pd.read_csv(truth_path)
+        true_col = next(col for col in truth if col.lower() == "true")
+        truth_dates = normalize_date_key(truth["date"])
+        if truth_dates.isna().any() or truth_dates.duplicated().any():
+            raise ValueError("Observation dates must be valid and unique.")
+        observed = pd.Series(pd.to_numeric(truth[true_col], errors="coerce").to_numpy(),
+                             index=truth_dates)
+        true = dates.map(observed).to_numpy()
 
-    target_len = TARGET_LENGTHS.get(step, 21)
-    if len(df_merged) > target_len:
-        df_merged = df_merged.tail(target_len).copy()
-
-    lower = df_merged[lower_col].to_numpy(dtype=float)
-    upper = df_merged[upper_col].to_numpy(dtype=float)
-    true = df_merged[true_col].to_numpy(dtype=float)
-
-    mask = np.isfinite(true) & np.isfinite(lower) & np.isfinite(upper)
-    true_clean = true[mask]
-    lower_clean = lower[mask]
-    upper_clean = upper[mask]
-
-    if true_clean.size == 0:
-        raise ValueError("No valid aligned true/lower/upper rows found.")
-
-    if np.any(upper_clean < lower_clean):
-        idx = np.where(upper_clean < lower_clean)[0][:5]
-        raise ValueError(f"upper is smaller than lower at rows: {idx}")
-
-    wis_points = wis_pointwise(lower_clean, upper_clean, true_clean, alpha=alpha)
-
-    os.makedirs(target_dir, exist_ok=True)
-    out_path = f"{target_dir}/wis80_point_step{step}.npy"
-    np.save(out_path, wis_points)
-
-    mean_wis = float(np.mean(wis_points))
-    picp = float(np.mean((true_clean >= lower_clean) & (true_clean <= upper_clean)))
-    mean_width = float(np.mean(upper_clean - lower_clean))
-
-    return out_path, mean_wis, picp, mean_width, len(wis_points)
+    wis = weighted_interval_score(quantiles, true)
+    valid = np.isfinite(wis)
+    if not valid.any():
+        raise ValueError("No date-matched rows with a complete quantile grid and observation.")
+    out_path = prediction_path.with_name(f"wis_point_step{step}.npy")
+    np.save(out_path, wis[valid])
+    np.save(out_path.with_name(f"wis_dates_step{step}.npy"), dates[valid].to_numpy(dtype=str))
+    return out_path, wis[valid]
 
 
 def main():
-    countries = [
-        "Belgium",
-        "Czechia",
-        "Denmark",
-        "France",
-        "Ireland",
-        "Italy",
-        "Netherlands",
-        "Poland",
-        "Romania",
-    ]
-    alpha = 0.2
+    parser = argparse.ArgumentParser(description="Recompute WIS from saved quantile forecasts.")
+    parser.add_argument("--results-root", type=Path, default=Path("results"))
+    parser.add_argument("--run-pattern", default="*")
+    args = parser.parse_args()
 
-    models = ["Ensemble"]  # "Ensemble", "Respicast", "TabPFN_ts", "SEIR"
-
-    for model in models:
-        print("\n==========================================")
-        print(f"Start computing model: {model}")
-        print("==========================================")
-
-        for country in countries:
-            print(f"\n=== {country} ===")
-            for step in [1, 2, 3, 4]:
-                try:
-                    out_path, mean_wis, picp, width, n = compute_and_save(
-                        country, step, model, alpha=alpha
-                    )
-                    print(
-                        f"step{step}: saved {out_path} | meanWIS80={mean_wis:.4f} "
-                        f"| PICP80={picp:.3f} | width={width:.3f} | n={n}"
-                    )
-                except Exception as e:
-                    print(f"step{step}: [skip] {e}")
+    saved = 0
+    skipped = 0
+    for run in sorted(args.results_root.glob(args.run_pattern)):
+        for path in sorted(run.glob("rolling_pred_step*.csv")):
+            match = re.search(r"_(real|simulated|augmented|combined)_([^_]+)_([^_]+)", run.name)
+            truth_path = None
+            if match:
+                kind, country, target = match.groups()
+                kind = "simulated" if kind == "simulated" else "real"
+                truth_path = args.results_root / f"Naive_{kind}_{country}_{target}" / path.name
+            try:
+                out_path, wis = compute_and_save(path, truth_path)
+                print(f"[OK] {out_path} | mean WIS={wis.mean():.4f} | n={len(wis)}")
+                saved += 1
+            except (ValueError, OSError, KeyError, StopIteration) as exc:
+                print(f"[SKIP] {path}: {exc}")
+                skipped += 1
+    print(f"Saved {saved} WIS files, skipped {skipped} forecast files.")
 
 
 if __name__ == "__main__":

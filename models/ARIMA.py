@@ -10,7 +10,9 @@ import warnings
 import numpy as np
 import torch
 import torch.nn as nn
+from scipy.special import ndtri
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
+from epi4cast.utils.metrics import WIS_QUANTILES
 
 
 class Model(nn.Module):
@@ -56,6 +58,7 @@ class Model(nn.Module):
 
         self.last_lower = None
         self.last_upper = None
+        self.last_quantiles = None
         self.last_orders = None
 
         if self.d == 1 and self.trend == "n":
@@ -189,6 +192,8 @@ class Model(nn.Module):
         preds = np.zeros((B, self.pred_len, C), dtype=np.float32)
         lowers = np.zeros((B, self.pred_len, C), dtype=np.float32)
         uppers = np.zeros((B, self.pred_len, C), dtype=np.float32)
+        quantiles = np.zeros((B, self.pred_len, C, len(WIS_QUANTILES)), dtype=np.float32)
+        normal_quantiles = ndtri(WIS_QUANTILES)
         orders = np.full((B, C, 3), -1, dtype=np.int32)
 
         for b in range(B):
@@ -202,6 +207,7 @@ class Model(nn.Module):
                     preds[b, :, c] = last
                     lowers[b, :, c] = last
                     uppers[b, :, c] = last
+                    quantiles[b, :, c] = last
                     continue
 
                 fitted = False
@@ -218,13 +224,17 @@ class Model(nn.Module):
                             ci = fc.conf_int(alpha=self.alpha)  # [pred_len, 2]
                             lo = np.asarray(ci[:, 0], dtype=np.float64)
                             hi = np.asarray(ci[:, 1], dtype=np.float64)
+                            se = np.asarray(fc.se_mean, dtype=np.float64)
+                            forecast_quantiles = mean[:, None] + se[:, None] * normal_quantiles
                         except Exception:
                             lo = mean.copy()
                             hi = mean.copy()
+                            forecast_quantiles = mean[:, None]
 
                         preds[b, :, c] = mean.astype(np.float32)
                         lowers[b, :, c] = lo.astype(np.float32)
                         uppers[b, :, c] = hi.astype(np.float32)
+                        quantiles[b, :, c] = forecast_quantiles
                         orders[b, c] = (pp, dd, qq)
 
                         fitted = True
@@ -236,9 +246,11 @@ class Model(nn.Module):
                     preds[b, :, c] = last
                     lowers[b, :, c] = last
                     uppers[b, :, c] = last
+                    quantiles[b, :, c] = last
 
         self.last_lower = lowers
         self.last_upper = uppers
+        self.last_quantiles = quantiles
         self.last_orders = orders
 
         out = torch.from_numpy(preds).to(device)

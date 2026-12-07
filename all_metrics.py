@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from recompute_wis import load_prediction_frame
+
 ROOT = Path("results")
 OUT_DIR = ROOT / "metrics_tables"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -80,6 +82,9 @@ def infer_country_method_trainsetting(path: Path):
             method = m
             break
 
+    if method == "Naive" and run_name.startswith(("naive_augmented_", "naive_combined_")):
+        return country, None, ""
+
     train_setting = ""
     if method in ["DLinear", "LSTM", "Autoformer"]:
         padded_run_name = f"_{run_name}_"
@@ -88,18 +93,18 @@ def infer_country_method_trainsetting(path: Path):
 
 # ---------- Main program ----------
 def main():
-    print("[INFO] Generating unified evaluation metrics (MAE, wMAPE, WIS80)...")
+    print("[INFO] Generating unified evaluation metrics (MAE, wMAPE, WIS)...")
     point_files = [(step, p) for step in STEPS for p in ROOT.rglob(f"*rolling_pred_step{step}.csv")]
 
     # 1. Build a super ground truth dictionary indexed by date (date -> true_value)
     ref_true = {} 
     for step, p in point_files:
         dt = infer_dataset_type(p)
-        country, _, _ = infer_country_method_trainsetting(p)
-        if country is None: continue
+        country, method, _ = infer_country_method_trainsetting(p)
+        if country is None or method is None: continue
         
         try:
-            df = pd.read_csv(p)
+            df = load_prediction_frame(p)
             true_col = "true" if "true" in df.columns else ("TRUE" if "TRUE" in df.columns else None)
             if true_col and "date" in df.columns and df[true_col].notna().any():
                 valid_df = df.dropna(subset=[true_col])
@@ -121,7 +126,7 @@ def main():
         expected_dates = set(NEW_DATES[-expected_len:])
 
         try:
-            df = pd.read_csv(p)
+            df = load_prediction_frame(p)
             if "date" not in df.columns: continue
             
             # Normalize date format to DD/MM/YYYY before filtering
@@ -166,22 +171,28 @@ def main():
 
     # 3. Read WIS (.npy)
     for step in STEPS:
-        for p in ROOT.rglob(f"*wis80_point_step{step}.npy"):
+        for p in ROOT.rglob(f"wis_point_step{step}.npy"):
             dt = infer_dataset_type(p)
             country, method, train_setting = infer_country_method_trainsetting(p)
             if country is None or method is None: continue
             
             try:
                 arr = np.load(p)
-                wis_m = float(np.nanmean(arr))
+                dates_file = p.with_name(f"wis_dates_step{step}.npy")
+                dates = normalize_dates_ddmmyyyy(pd.Series(np.load(dates_file)))
+                expected = NEW_DATES[-TARGET_LENGTHS[step]:]
+                arr = arr[dates.isin(expected).to_numpy() & np.isfinite(arr)]
+                if not len(arr):
+                    continue
+                wis_m = float(arr.mean())
                 rows.append({
                     "dataset_type": dt, "country": country, "method": method,
                     "train_setting": train_setting, "step": step,
-                    "metric": "WIS80_mean", "value": wis_m, 
+                    "metric": "WIS_mean", "value": wis_m,
                     "n_used": len(arr), "source_file": str(p)
                 })
-            except Exception:
-                pass
+            except (OSError, ValueError) as exc:
+                print(f"[WARN] Failed to read WIS {p}: {exc}")
 
     # 4. Generate output DataFrame and save
     df_out = pd.DataFrame(rows)

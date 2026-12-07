@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 import pandas as pd
 
+from utils.metrics import WIS_COLUMNS, WIS_QUANTILES
+
 COUNTRY_FULL = {
     "BE": "Belgium",
     "CZ": "Czechia",
@@ -28,6 +30,8 @@ def build_respicast_wide_targetcol(
     target_name: str = "ILI incidence",
     steps=(1, 2, 3, 4),
     clip_lower_at_zero: bool = True,
+    model_label: str = "Respicast",
+    target_dates_by_step: dict[int, pd.DatetimeIndex] | None = None,
 ) -> None:
     script_dir = Path(__file__).resolve().parent
     project_root = script_dir  
@@ -45,7 +49,7 @@ def build_respicast_wide_targetcol(
     else:
         out_root = Path(out_root)
 
-    csv_files = sorted(list(respicast_dir.rglob("*.csv")) + list(respicast_dir.rglob("*.CSV")))
+    csv_files = sorted({*respicast_dir.rglob("*.csv"), *respicast_dir.rglob("*.CSV")})
     if not csv_files:
         raise FileNotFoundError(f"No CSV files under: {respicast_dir.resolve()}")
 
@@ -79,7 +83,7 @@ def build_respicast_wide_targetcol(
 
     for country in countries:
         full = COUNTRY_FULL.get(country, country)
-        out_dir = out_root / f"Respicast_real_{full}_ILI"
+        out_dir = out_root / f"{model_label}_real_{full}_ILI"
         out_dir.mkdir(parents=True, exist_ok=True)
 
         df_c = all_df[all_df["location"] == country].copy()
@@ -89,37 +93,35 @@ def build_respicast_wide_targetcol(
 
         for step in steps:
             df_h = df_c[df_c["horizon"] == step].copy()
+            # The hub labels weeks by Sunday; this project labels them by Monday.
+            df_h["date"] = df_h["target_end_date"] - pd.Timedelta(days=6)
+            if target_dates_by_step is not None:
+                df_h = df_h[df_h["date"].isin(target_dates_by_step[step])]
             if df_h.empty:
                 print(f"[INFO] No rows for {country} horizon={step}")
                 continue
 
-            # median -> target
-            med = df_h[df_h["output_type"] == "median"][["target_end_date", "value"]].copy()
-            med = med.rename(columns={"target_end_date": "date", "value": "target"})
-
-            # quantile 0.1/0.9 -> lower80/upper80
-            q10 = df_h[(df_h["output_type"] == "quantile") & (df_h["output_type_id"].sub(0.1).abs() < 1e-9)][
-                ["target_end_date", "value"]
-            ].copy()
-            q90 = df_h[(df_h["output_type"] == "quantile") & (df_h["output_type_id"].sub(0.9).abs() < 1e-9)][
-                ["target_end_date", "value"]
-            ].copy()
-
-            q10 = q10.rename(columns={"target_end_date": "date", "value": "lower80"})
-            q90 = q90.rename(columns={"target_end_date": "date", "value": "upper80"})
-
-            wide = med.merge(q10, on="date", how="outer").merge(q90, on="date", how="outer")
-
-          
-            wide = wide.sort_values("date").groupby("date", as_index=False).last()
-
-           
-            wide = wide[["date", "target", "lower80", "upper80"]].copy()
-
+            quantiles = df_h[
+                df_h["output_type"].eq("quantile") & df_h["output_type_id"].isin(WIS_QUANTILES)
+            ]
+            wide = quantiles.pivot_table(
+                index=["date", "origin_date"], columns="output_type_id",
+                values="value", aggfunc="last",
+            ).reindex(columns=WIS_QUANTILES)
+            median = df_h[df_h["output_type"].eq("median")].groupby(
+                ["date", "origin_date"]
+            )["value"].last()
+            wide[0.5] = wide[0.5].fillna(median)
+            wide.columns = list(WIS_COLUMNS)
+            wide = wide.reset_index().sort_values(["date", "origin_date"])
+            wide = wide.drop_duplicates("date", keep="last")
             if clip_lower_at_zero:
-                wide["lower80"] = wide["lower80"].clip(lower=0.0)
-
-            wide["date"] = pd.to_datetime(wide["date"]).dt.strftime("%Y-%m-%d")
+                wide[list(WIS_COLUMNS)] = wide[list(WIS_COLUMNS)].clip(lower=0.0)
+            wide["target"] = wide["q0.5"]
+            wide["pred"] = wide["target"]
+            wide["lower80"] = wide["q0.1"]
+            wide["upper80"] = wide["q0.9"]
+            wide["date"] = wide["date"].dt.strftime("%Y-%m-%d")
 
             out_path = out_dir / f"rolling_pred_step{step}.csv"
             wide.to_csv(out_path, index=False)

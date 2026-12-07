@@ -28,7 +28,7 @@ STEPS = [1, 2, 3, 4]
 METRICS = [
     ("MAE", "MAE"),
     ("WMAPE", "WMAPE"),
-    ("WIS80", "IS80"),
+    ("WIS", "WIS"),
 ]
 
 SETTING_LABELS = {
@@ -282,7 +282,7 @@ def make_summary_table(df: pd.DataFrame, metric_key: str, metric_display: str) -
 def main() -> None:
     df = collect_records()
     long_path = OUT_DIR / "deep_window_metrics_long.csv"
-    df.rename(columns={"WIS80": "IS80"}).to_csv(long_path, index=False)
+    df.to_csv(long_path, index=False)
 
     summary = (
         df.groupby(["method", "train_setting", "lookback"], dropna=False)[[metric_key for metric_key, _ in METRICS]]
@@ -290,7 +290,7 @@ def main() -> None:
         .reset_index()
     )
     summary_path = OUT_DIR / "deep_window_metrics_summary.csv"
-    summary.rename(columns={"WIS80": "IS80"}).to_csv(summary_path, index=False)
+    summary.to_csv(summary_path, index=False)
 
     print(f"[OK] wrote {long_path} rows={len(df)}")
     print(f"[OK] wrote {summary_path} rows={len(summary)}")

@@ -6,7 +6,7 @@ from epi4cast.data_provider.data_factory import data_provider
 from epi4cast.exp.exp_basic import Exp_Basic
 from epi4cast.models import ARIMA, Autoformer, DLinear, LSTM, Naive
 from epi4cast.utils.tools import EarlyStopping, adjust_learning_rate, visual, test_params_flop
-from epi4cast.utils.metrics import metric, mean_WIS_interval, PICP
+from epi4cast.utils.metrics import PICP, WIS_COLUMNS, WIS_QUANTILES, metric, weighted_interval_score
 
 
 #from tabpfn_ts.models.tabpfn_ts import TabPFN_ts
@@ -30,8 +30,7 @@ class Exp_Main(Exp_Basic):
     def __init__(self, args):
         super(Exp_Main, self).__init__(args)
         self.global_sigma = None # sd
-        self.res_q_low = None   # save each horizon's q10 residual
-        self.res_q_high = None  # save each horizon's q90 residual
+        self.residual_quantiles = None
 
     def _build_model(self):
         model_dict = {
@@ -120,20 +119,8 @@ class Exp_Main(Exp_Basic):
         self.model.train()
         return total_loss, all_preds, all_trues
 
-    def _inverse_3d(self, dataset, arr3d):
-        """arr3d: (B, L, C) -> inverse_transform per feature"""
-        B, L, C = arr3d.shape
-        flat = arr3d.reshape(-1, C)
-        inv = dataset.inverse_transform(flat)
-        return inv.reshape(B, L, C)
-
-    def _calibrate_residual_quantiles(self, vali_data, vali_loader, alpha=0.2):
-        """
-        use validation data's all windows and horizons to compute quantile residual intervals:
-          q_low[h] = quantile(residual_h, alpha/2)
-          q_high[h] = quantile(residual_h, 1-alpha/2)
-        return q_low, q_high with length pred_len
-        """
+    def _calibrate_residual_quantiles(self, vali_data, vali_loader):
+        """Estimate validation residual quantiles for each horizon."""
         pred_len = self.args.pred_len
         residuals = [[] for _ in range(pred_len)]
 
@@ -164,34 +151,22 @@ class Exp_Main(Exp_Basic):
                 pred_np = outputs.detach().cpu().numpy()
                 true_np = true.detach().cpu().numpy()
 
-                #  transform to real scale and then compute residual
+                errors = true_np[..., -1] - pred_np[..., -1]
                 if vali_data.scale:
-                    pred_np = self._inverse_3d(vali_data, pred_np)
-                    true_np = self._inverse_3d(vali_data, true_np)
-
-                # target（last column）
-                pred_t = pred_np[..., -1]  # (B, pred_len)
-                true_t = true_np[..., -1]  # (B, pred_len)
+                    scale = vali_data.scaler.scale_[-1]
+                    errors = errors / scale if hasattr(vali_data.scaler, "min_") else errors * scale
 
                 for h in range(pred_len):
-                    residuals[h].append(true_t[:, h] - pred_t[:, h])
+                    residuals[h].append(errors[:, h])
 
-        self.model.train()
-
-        q_low = np.zeros(pred_len, dtype=float)
-        q_high = np.zeros(pred_len, dtype=float)
-
-        for h in range(pred_len):
-            if len(residuals[h]) == 0:
-                # fallback：If a horizon h has no data, set to 0 (rare)
-                q_low[h] = 0.0
-                q_high[h] = 0.0
-                continue
-            r = np.concatenate(residuals[h], axis=0)  # (N,)
-            q_low[h] = float(np.quantile(r, alpha / 2.0))
-            q_high[h] = float(np.quantile(r, 1.0 - alpha / 2.0))
-
-        return q_low, q_high
+        quantiles = []
+        for h, batches in enumerate(residuals, start=1):
+            values = np.concatenate(batches) if batches else np.empty(0)
+            values = values[np.isfinite(values)]
+            if not len(values):
+                raise ValueError(f"No finite validation residuals for step {h}.")
+            quantiles.append(np.quantile(values, WIS_QUANTILES))
+        return np.asarray(quantiles)
 
 
     def train(self, setting):
@@ -316,25 +291,7 @@ class Exp_Main(Exp_Basic):
 
         best_model_path = path + '/' + 'checkpoint.pth'
         self.model.load_state_dict(torch.load(best_model_path))
-        # --- NEW BLOCK TO CALCULATE SIGMA ---
-        print("Calculating global sigma from validation set residuals...")
-        # Use validation residuals to compute 80% interval
-        if not self.args.train_only:
-            try:
-                print("Calibrating residual quantiles on validation set for WIS(80%)...")
-                q_low, q_high = self._calibrate_residual_quantiles(vali_data, vali_loader, alpha=0.2)
-                self.res_q_low = q_low
-                self.res_q_high = q_high
-                print("Residual quantiles (q10/q90) by horizon:", list(zip(q_low, q_high)))
-
-
-            except Exception as e:
-                print(f"Warning: residual quantile calibration failed: {e}")
-                self.res_q_low = None
-                self.res_q_high = None
-        else:
-            self.res_q_low = None
-            self.res_q_high = None
+        self.residual_quantiles = None
         return self.model
 
     def test(self, setting, test=0):
@@ -344,6 +301,13 @@ class Exp_Main(Exp_Basic):
         if test:
             print('loading model')
             self.model.load_state_dict(torch.load(os.path.join('./checkpoints/' + setting, 'checkpoint.pth')))
+
+        arima_model = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+        if self.args.model != "ARIMA" and self.residual_quantiles is None:
+            if self.args.train_only:
+                raise ValueError("WIS residual calibration requires the configured validation split.")
+            vali_data, vali_loader = self._get_data(flag="val")
+            self.residual_quantiles = self._calibrate_residual_quantiles(vali_data, vali_loader)
 
         # ---------- folders ----------
         # --- force outputs under epi4cast/ regardless of cwd ---
@@ -374,7 +338,6 @@ class Exp_Main(Exp_Basic):
 
         # use full dates for plotting
         dates_window = test_data.dates.values  # length = T
-        alpha = 0.2  # 80% interval
 
         # helper: build one model forward for a given start index s
         def forward_one_window(s):
@@ -422,7 +385,9 @@ class Exp_Main(Exp_Basic):
             batch_y_mark = torch.from_numpy(y_mark).float().unsqueeze(0).to(self.device)  # (1, label+pred, mark_dim)
 
             with torch.no_grad():
-                if 'Linear' in self.args.model:
+                if self.args.model == "ARIMA":
+                    out = arima_model(batch_x, batch_x_mark, dec_inp_t, batch_y_mark)
+                elif 'Linear' in self.args.model:
                     out = self.model(batch_x)
                 else:
                     out = self.model(batch_x, batch_x_mark, dec_inp_t, batch_y_mark)
@@ -434,22 +399,10 @@ class Exp_Main(Exp_Basic):
             out = out[:, -pred_len:, f_dim:]  # (1, pred_len, C')
             out_np = out.detach().cpu().numpy()[0]  # (pred_len, C')
 
-            # ---- SARIMA CI hook: grab model-produced CI (same window) ----
-            use_arima_ci = (self.args.model == 'ARIMA') and hasattr(self.model, "last_lower") and (
-                        self.model.last_lower is not None)
-            if use_arima_ci:
-                # last_lower/upper were set inside ARIMA forward()
-                lower_np = self.model.last_lower  # expected (B, pred_len, C)
-                upper_np = self.model.last_upper
-
-                # keep consistent slice and batch index 0
-                # (ARIMA forward already outputs pred_len, but we slice defensively)
-                lower_np = lower_np[0, -pred_len:, :]
-                upper_np = upper_np[0, -pred_len:, :]
-            else:
-                lower_np, upper_np = None, None
-
-            return out_np, lower_np, upper_np
+            quantiles = None
+            if self.args.model == "ARIMA":
+                quantiles = arima_model.last_quantiles[0, -pred_len:, -1, :].copy()
+            return out_np, quantiles
 
         # -------- per-horizon evaluation --------
         results_by_h = {}
@@ -458,19 +411,18 @@ class Exp_Main(Exp_Basic):
         # Fit/forecast each rolling origin once, then reuse the 4-step forecast
         # across all horizons. This is especially important for auto-ARIMA.
         for s in range(0, T - seq_len + 1):
-            out, arima_low, arima_up = forward_one_window(s)
-            window_outputs.append((s, out, arima_low, arima_up))
+            out, quantiles = forward_one_window(s)
+            window_outputs.append((s, out, quantiles))
 
         for h in range(pred_len):  # h=0..3 => 1..4-step
             step = h + 1
             preds_h = []
             trues_h = []
             idx_h = []  # global time indices of targets
-            arima_low_h = []  # NEW
-            arima_up_h = []  # NEW
+            arima_quantiles = []
 
             # start index s: allow up to T-seq_len (not restricted by pred_len)
-            for s, out, arima_low, arima_up in window_outputs:
+            for s, out, quantiles in window_outputs:
                 target_global_idx = s + seq_len + h  # the time index we evaluate
                 if target_global_idx >= T:
                     continue  # beyond season end -> do not evaluate
@@ -482,74 +434,48 @@ class Exp_Main(Exp_Basic):
                 preds_h.append(pred_scaled)
                 trues_h.append(true_real)
                 idx_h.append(target_global_idx)
-                # NEW: store ARIMA CI (scaled) if available
-                if self.args.model == 'ARIMA' and arima_low is not None:
-                    arima_low_h.append(arima_low[h, -1])
-                    arima_up_h.append(arima_up[h, -1])
+                if quantiles is not None:
+                    arima_quantiles.append(quantiles[h])
 
-            preds_h = np.array(preds_h, dtype=float)
-            trues_h = np.array(trues_h, dtype=float)
-            arima_low_h = np.array(arima_low_h, dtype=float) if len(arima_low_h) > 0 else None
-            arima_up_h = np.array(arima_up_h, dtype=float) if len(arima_up_h) > 0 else None
+            preds_h = np.asarray(preds_h, dtype=float)
+            trues_h = np.asarray(trues_h, dtype=float)
+            if not len(trues_h):
+                continue
 
-            # inverse scale preds if needed (only for target)
             if test_data.scale:
-                try:
-                    if hasattr(test_data.scaler, 'min_'):
-                        target_scale = test_data.scaler.scale_[-1]
-                        target_min = test_data.scaler.min_[-1]
-                        preds_h = (preds_h / target_scale) + target_min
-                    elif hasattr(test_data.scaler, 'mean_'):
-                        target_scale = test_data.scaler.scale_[-1]
-                        target_mean = test_data.scaler.mean_[-1]
-                        preds_h = (preds_h * target_scale) + target_mean
-                except Exception as e:
-                    print(f"Warning: could not reverscale preds_h. Error: {e}")
-
-                # ---- choose CI source ----
-                if self.args.model == 'ARIMA' and (arima_low_h is not None) and (arima_up_h is not None):
-                    # ARIMA CI also needs inverse scaling (same as preds_h)
-                    if test_data.scale:
-                        try:
-                            if hasattr(test_data.scaler, 'min_'):
-                                target_scale = test_data.scaler.scale_[-1]
-                                target_min = test_data.scaler.min_[-1]
-                                arima_low_h = (arima_low_h / target_scale) + target_min
-                                arima_up_h = (arima_up_h / target_scale) + target_min
-                            elif hasattr(test_data.scaler, 'mean_'):
-                                target_scale = test_data.scaler.scale_[-1]
-                                target_mean = test_data.scaler.mean_[-1]
-                                arima_low_h = (arima_low_h * target_scale) + target_mean
-                                arima_up_h = (arima_up_h * target_scale) + target_mean
-                        except Exception as e:
-                            print(f"Warning: could not reverscale ARIMA CI. Error: {e}")
-
-                    lower_h = arima_low_h
-                    upper_h = arima_up_h
+                scaler = test_data.scaler
+                scale = scaler.scale_[-1]
+                if hasattr(scaler, "min_"):
+                    shift = -scaler.min_[-1] / scale
+                    scale = 1 / scale
                 else:
-                    # your existing residual-quantile CI
-                    lower_h = preds_h + float(self.res_q_low[h])
-                    upper_h = preds_h + float(self.res_q_high[h])
+                    shift = scaler.mean_[-1]
+            else:
+                scale, shift = 1.0, 0.0
 
+            preds_h = preds_h * scale + shift
+            if arima_quantiles:
+                quantiles_h = np.asarray(arima_quantiles) * scale + shift
+            else:
+                quantiles_h = preds_h[:, None] + self.residual_quantiles[h]
+            quantiles_h = np.clip(quantiles_h, 0, None)
+            lower_h, upper_h = quantiles_h[:, 0], quantiles_h[:, -1]
+            wis_points = weighted_interval_score(quantiles_h, trues_h)
+            valid = np.isfinite(wis_points)
+            if not valid.any():
+                raise ValueError(f"No complete forecast and observation pairs for WIS at step {step}.")
+            np.save(os.path.join(save_folder, f"wis_point_step{step}.npy"), wis_points[valid])
+            np.save(os.path.join(save_folder, f"wis_dates_step{step}.npy"),
+                    pd.to_datetime(dates_window[idx_h][valid]).strftime("%Y-%m-%d").to_numpy(dtype=str))
 
-            lower_h = np.clip(lower_h, a_min=0, a_max=None)
-            # ---- NEW: per-point WIS (80% interval), for boxplots ----
-            # WIS_alpha(l,u,y) = (u-l) + (2/alpha)*(l-y)*1[y<l] + (2/alpha)*(y-u)*1[y>u]
-            width = upper_h - lower_h
-            under = np.maximum(lower_h - trues_h, 0.0)
-            over = np.maximum(trues_h - upper_h, 0.0)
-            wis80_point = width + (2.0 / alpha) * (under + over)  # shape [N]
-            np.save(os.path.join(save_folder, f"wis80_point_step{step}.npy"), wis80_point)
-
-            picp80 = PICP(lower_h, upper_h, trues_h)
-            wis80 = mean_WIS_interval(lower_h, upper_h, trues_h, alpha)
-
+            picp80 = PICP(lower_h[valid], upper_h[valid], trues_h[valid])
+            wis = float(np.mean(wis_points[valid]))
 
             point_metrics = metric(preds_h.reshape(1, -1, 1), trues_h.reshape(1, -1, 1))
 
             print(f"\n===== {h + 1}-step (save only step {h + 1}) =====")
             print("PICP (80% interval):", picp80)
-            print("Mean WIS (80% interval):", wis80)
+            print("Mean WIS:", wis)
             print("Point metrics:", point_metrics)
 
             # -------- plot: put predictions back to full timeline --------
@@ -591,13 +517,14 @@ class Exp_Main(Exp_Basic):
                 f"lower80_step{step}": lower_plot,
                 f"upper80_step{step}": upper_plot,
             })
+            df_step.loc[idx_h, list(WIS_COLUMNS)] = quantiles_h
             df_step.to_csv(os.path.join(save_folder, f"rolling_pred_step{step}.csv"), index=False)
 
             # ---- SAVE metrics line (append) ----
             metrics_line = {
                 "step": step,
                 "PICP80": float(picp80),
-                "WIS80": float(wis80),
+                "WIS": wis,
                 **{k: float(v) for k, v in point_metrics.items()}
             }
             with open(os.path.join(save_folder, "metrics_by_step.txt"), "a", encoding="utf-8") as f:

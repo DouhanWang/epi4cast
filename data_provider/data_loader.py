@@ -68,7 +68,7 @@ class Dataset_Custom(Dataset):
                 df_raw['anno'].astype(str) + ' ' +
                 df_raw['settimana'].astype(str) + ' 1'
         )
-        df_raw['date'] = pd.to_datetime(df_raw['date_str'], format='%Y %W %w')
+        df_raw['date'] = pd.to_datetime(df_raw['date_str'], format='%G %V %u')
 
         # keep only the columns we need
         df_raw = df_raw[['item_id', 'season_id', 'date', 'incidenza']].copy()
